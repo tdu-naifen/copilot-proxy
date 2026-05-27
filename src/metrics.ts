@@ -1,10 +1,11 @@
 // Lightweight in-process metrics for the dashboard.
 //
-// Tracks rolling per-second windows (last 60s) for request rate and bytes/s,
-// plus cumulative per-model counters. Single global instance; safe to import
-// from anywhere.
+// Tracks rolling per-second windows (last 60s), cumulative per-model counters,
+// and per-session/agent counters. Single global instance; safe to import from anywhere.
 
 const WINDOW_SECONDS = 60
+const MAX_SESSIONS = 100
+const MAX_AGENTS_PER_SESSION = 25
 
 class Ring {
   values: number[]
@@ -29,6 +30,34 @@ export interface PerModelStats {
   active: number
 }
 
+export interface MetricsContext {
+  model: string
+  sessionId: string
+  agentId: string
+  agentKind: "main" | "subagent" | "unknown"
+}
+
+export interface AgentStats {
+  id: string
+  kind: MetricsContext["agentKind"]
+  count: number
+  bytes: number
+  estimatedTokens: number
+  errors: number
+  active: number
+}
+
+export interface SessionStats {
+  id: string
+  count: number
+  bytes: number
+  estimatedTokens: number
+  errors: number
+  active: number
+  agents: Map<string, AgentStats>
+}
+
+
 class Metrics {
   startedAt = Date.now()
   totalReq = 0
@@ -36,11 +65,16 @@ class Metrics {
   totalBytes = 0
   active = 0
   perModel = new Map<string, PerModelStats>()
+  sessions = new Map<string, SessionStats>()
   reqsPerSec = new Ring(WINDOW_SECONDS)
   bytesPerSec = new Ring(WINDOW_SECONDS)
+  tokensPerSec = new Ring(WINDOW_SECONDS)
+  errorsPerSec = new Ring(WINDOW_SECONDS)
 
   private currReq = 0
   private currBytes = 0
+  private currTokens = 0
+  private currErrors = 0
   private ticker?: ReturnType<typeof setInterval>
 
   start(): void {
@@ -48,8 +82,12 @@ class Metrics {
     this.ticker = setInterval(() => {
       this.reqsPerSec.push(this.currReq)
       this.bytesPerSec.push(this.currBytes)
+      this.tokensPerSec.push(this.currTokens)
+      this.errorsPerSec.push(this.currErrors)
       this.currReq = 0
       this.currBytes = 0
+      this.currTokens = 0
+      this.currErrors = 0
     }, 1000)
     this.ticker.unref?.()
   }
@@ -68,43 +106,93 @@ class Metrics {
     return m
   }
 
-  requestStart(model: string): void {
+  private sessionBucket(id: string): SessionStats {
+    let s = this.sessions.get(id)
+    if (!s) {
+      const sessionId = this.sessions.size >= MAX_SESSIONS ? "other" : id
+      s = this.sessions.get(sessionId)
+      if (!s) {
+        s = { id: sessionId, count: 0, bytes: 0, estimatedTokens: 0, errors: 0, active: 0, agents: new Map() }
+        this.sessions.set(sessionId, s)
+      }
+    }
+    return s
+  }
+
+  private agentBucket(session: SessionStats, ctx: MetricsContext): AgentStats {
+    const agentId = session.agents.size >= MAX_AGENTS_PER_SESSION && !session.agents.has(ctx.agentId)
+      ? "other"
+      : ctx.agentId
+    let a = session.agents.get(agentId)
+    if (!a) {
+      a = { id: agentId, kind: agentId === "other" ? "unknown" : ctx.agentKind, count: 0, bytes: 0, estimatedTokens: 0, errors: 0, active: 0 }
+      session.agents.set(agentId, a)
+    }
+    return a
+  }
+
+  requestStart(ctx: MetricsContext): void {
     this.totalReq++
     this.currReq++
     this.active++
-    const m = this.bucket(model)
+    const m = this.bucket(ctx.model)
     m.count++
     m.active++
+    const s = this.sessionBucket(ctx.sessionId)
+    const a = this.agentBucket(s, ctx)
+    s.count++
+    s.active++
+    a.count++
+    a.active++
   }
 
-  requestEnd(model: string, ok: boolean): void {
+  requestEnd(ctx: MetricsContext, ok: boolean): void {
     this.active = Math.max(0, this.active - 1)
-    const m = this.bucket(model)
+    const m = this.bucket(ctx.model)
     m.active = Math.max(0, m.active - 1)
+    const s = this.sessionBucket(ctx.sessionId)
+    const a = this.agentBucket(s, ctx)
+    s.active = Math.max(0, s.active - 1)
+    a.active = Math.max(0, a.active - 1)
     if (!ok) {
       this.totalErr++
+      this.currErrors++
       m.errors++
+      s.errors++
+      a.errors++
     }
   }
 
-  addBytes(model: string, n: number): void {
+  addBytes(ctx: MetricsContext, n: number): void {
     if (n <= 0) return
     this.totalBytes += n
     this.currBytes += n
-    this.bucket(model).bytes += n
+    this.bucket(ctx.model).bytes += n
+    const s = this.sessionBucket(ctx.sessionId)
+    const a = this.agentBucket(s, ctx)
+    s.bytes += n
+    a.bytes += n
   }
+
+  addEstimatedTokens(ctx: MetricsContext, n: number): void {
+    if (n <= 0) return
+    this.currTokens += n
+    const s = this.sessionBucket(ctx.sessionId)
+    const a = this.agentBucket(s, ctx)
+    s.estimatedTokens += n
+    a.estimatedTokens += n
+  }
+
 }
 
 export const metrics = new Metrics()
 
-// Wrap a ReadableStream so each chunk's byte length is counted against the
-// given model. Also calls requestEnd(model, ok) when the stream terminates.
 export function meterStream(
   src: ReadableStream<Uint8Array> | null,
-  model: string,
+  ctx: MetricsContext,
 ): ReadableStream<Uint8Array> {
   if (!src) {
-    metrics.requestEnd(model, true)
+    metrics.requestEnd(ctx, true)
     return new ReadableStream({ start(c) { c.close() } })
   }
   return new ReadableStream<Uint8Array>({
@@ -116,7 +204,7 @@ export function meterStream(
           const { value, done } = await reader.read()
           if (done) break
           if (value) {
-            metrics.addBytes(model, value.byteLength)
+            metrics.addBytes(ctx, value.byteLength)
             controller.enqueue(value)
           }
         }
@@ -125,13 +213,18 @@ export function meterStream(
         ok = false
         controller.error(e)
       } finally {
-        metrics.requestEnd(model, ok)
+        metrics.requestEnd(ctx, ok)
         try { reader.releaseLock() } catch { /* ignore */ }
       }
     },
     cancel(reason) {
-      metrics.requestEnd(model, true)
+      metrics.requestEnd(ctx, true)
       return src.cancel(reason)
     },
   })
+}
+
+export function estimateTokens(text: string): number {
+  if (!text) return 0
+  return Math.max(1, Math.ceil(text.length / 4))
 }

@@ -43,6 +43,12 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
 }
 
+function fmtCount(n: number): string {
+  if (n < 1000) return String(n)
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`
+  return `${(n / 1_000_000).toFixed(1)}m`
+}
+
 function fmtUptime(ms: number): string {
   const s = Math.floor(ms / 1000)
   const h = Math.floor(s / 3600)
@@ -59,6 +65,22 @@ function pad(s: string, n: number): string {
   const visible = s.replace(/\x1b\[[0-9;]*m/g, "")
   if (visible.length >= n) return s
   return s + " ".repeat(n - visible.length)
+}
+
+function activeDot(active: number): string {
+  return active > 0 ? `${GREEN}●${RESET}` : `${DIM}○${RESET}`
+}
+
+function activeSpacer(active: number): string {
+  return active > 0 ? `${GREEN}●${RESET}` : " "
+}
+
+function errorSuffix(errors: number): string {
+  return errors > 0 ? ` ${RED}✗${errors}${RESET}` : ""
+}
+
+function compareActiveCount(a: { active: number; count: number }, b: { active: number; count: number }): number {
+  return b.active - a.active || b.count - a.count
 }
 
 export interface DashboardOptions {
@@ -106,12 +128,20 @@ export function startDashboard(opts: DashboardOptions): { stop: () => void } {
     const chartW = Math.min(60, cols - 28)
     const reqs = metrics.reqsPerSec.ordered()
     const bytes = metrics.bytesPerSec.ordered()
+    const tokens = metrics.tokensPerSec.ordered()
+    const errors = metrics.errorsPerSec.ordered()
     const reqsNow = reqs[reqs.length - 1] ?? 0
     const bytesNow = bytes[bytes.length - 1] ?? 0
+    const tokensNow = tokens[tokens.length - 1] ?? 0
+    const errorsNow = errors[errors.length - 1] ?? 0
     const reqsMax = Math.max(1, ...reqs)
     const bytesMax = Math.max(1, ...bytes)
+    const tokensMax = Math.max(1, ...tokens)
+    const errorsMax = Math.max(1, ...errors)
 
     lines.push(`${BOLD}req/s${RESET}    ${YELLOW}${sparkline(reqs, chartW)}${RESET}  ${DIM}now${RESET} ${reqsNow}  ${DIM}peak${RESET} ${reqsMax}`)
+    lines.push(`${BOLD}tok/s${RESET}    ${CYAN}${sparkline(tokens, chartW)}${RESET}  ${DIM}now${RESET} ${fmtCount(tokensNow)}  ${DIM}peak${RESET} ${fmtCount(tokensMax)} ${DIM}estimated${RESET}`)
+    lines.push(`${BOLD}err/s${RESET}    ${RED}${sparkline(errors, chartW)}${RESET}  ${DIM}now${RESET} ${errorsNow}  ${DIM}peak${RESET} ${errorsMax}`)
     lines.push(`${BOLD}bytes/s${RESET}  ${GREEN}${sparkline(bytes, chartW)}${RESET}  ${DIM}now${RESET} ${fmtBytes(bytesNow)}  ${DIM}peak${RESET} ${fmtBytes(bytesMax)}`)
     lines.push("")
 
@@ -132,6 +162,35 @@ export function startDashboard(opts: DashboardOptions): { stop: () => void } {
           `${activeMark}${pad(id, 24)} ${bar(stats.count, maxCount, barW)} ` +
             `${pad(String(stats.count), 5)} ${DIM}${pad(fmtBytes(stats.bytes), 10)}${RESET}${errPart}`,
         )
+      }
+    }
+
+    const sessions = [...metrics.sessions.values()]
+      .sort(compareActiveCount)
+      .slice(0, Math.max(3, rows - lines.length - 5))
+    if (sessions.length > 0) {
+      lines.push("")
+      lines.push(`${BOLD}Sessions${RESET}  ${DIM}(in-memory, current proxy process)${RESET}`)
+      for (const session of sessions) {
+        lines.push(
+          `${activeDot(session.active)} ${pad(session.id, 18)} ` +
+            `${DIM}active${RESET} ${pad(String(session.active), 3)} ` +
+            `${DIM}req${RESET} ${pad(String(session.count), 4)} ` +
+            `${DIM}tok${RESET} ${pad(fmtCount(session.estimatedTokens), 7)} ` +
+            `${DIM}bytes${RESET} ${pad(fmtBytes(session.bytes), 9)}${errorSuffix(session.errors)}`,
+        )
+        const agents = [...session.agents.values()].sort(compareActiveCount)
+        for (const [idx, agent] of agents.entries()) {
+          const branch = idx === agents.length - 1 ? "└─" : "├─"
+          lines.push(
+            `  ${branch} ${activeSpacer(agent.active)} ${pad(`${agent.id} (${agent.kind})`, 24)} ` +
+              `${DIM}active${RESET} ${pad(String(agent.active), 3)} ` +
+              `${DIM}req${RESET} ${pad(String(agent.count), 4)} ` +
+              `${DIM}tok${RESET} ${pad(fmtCount(agent.estimatedTokens), 7)}${errorSuffix(agent.errors)}`,
+          )
+          if (lines.length >= rows - 2) break
+        }
+        if (lines.length >= rows - 2) break
       }
     }
 

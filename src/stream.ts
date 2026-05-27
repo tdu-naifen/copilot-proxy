@@ -20,6 +20,8 @@ export interface SSEEvent {
   data: string
 }
 
+export type TokenObserver = (text: string) => void
+
 // Parse a Web ReadableStream of bytes into a generator of SSE events.
 export async function* parseSSE(body: ReadableStream<Uint8Array> | null): AsyncGenerator<SSEEvent> {
   if (!body) return
@@ -107,6 +109,7 @@ interface BlockState {
 export function translateChatStream(
   upstream: ReadableStream<Uint8Array> | null,
   requestedModel: string,
+  onTokenText?: TokenObserver,
 ): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -196,6 +199,7 @@ export function translateChatStream(
           const d = choice.delta ?? {}
           if (typeof d.content === "string" && d.content.length > 0) {
             const blk = ensureTextBlock()
+            onTokenText?.(d.content)
             writeAnthropicEvent(controller, "content_block_delta", {
               type: "content_block_delta", index: blk.index,
               delta: { type: "text_delta", text: d.content },
@@ -206,6 +210,7 @@ export function translateChatStream(
             const blk = ensureToolBlock(tcIndex, tc.id, tc.function?.name)
             const args = tc.function?.arguments
             if (args) {
+              onTokenText?.(args)
               writeAnthropicEvent(controller, "content_block_delta", {
                 type: "content_block_delta", index: blk.index,
                 delta: { type: "input_json_delta", partial_json: args },
@@ -276,6 +281,7 @@ interface RespStreamEvent {
 export function translateResponsesStream(
   upstream: ReadableStream<Uint8Array> | null,
   requestedModel: string,
+  onTokenText?: TokenObserver,
 ): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -347,6 +353,7 @@ export function translateResponsesStream(
           if (t === "response.output_text.delta" && e.output_index != null && typeof e.delta === "string") {
             const blk = blocks.get(e.output_index)
             if (blk && blk.type === "text") {
+              onTokenText?.(e.delta)
               writeAnthropicEvent(controller, "content_block_delta", {
                 type: "content_block_delta", index: blk.index,
                 delta: { type: "text_delta", text: e.delta },
@@ -358,6 +365,7 @@ export function translateResponsesStream(
           if (t === "response.function_call_arguments.delta" && e.output_index != null && typeof e.delta === "string") {
             const blk = blocks.get(e.output_index)
             if (blk && blk.type === "tool_use") {
+              onTokenText?.(e.delta)
               writeAnthropicEvent(controller, "content_block_delta", {
                 type: "content_block_delta", index: blk.index,
                 delta: { type: "input_json_delta", partial_json: e.delta },

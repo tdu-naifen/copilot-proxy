@@ -105,8 +105,10 @@ try {
 
 if (args.help) { printHelp(); process.exit(0) }
 
+const models = listModels()
+
 if (args.listModels) {
-  for (const m of listModels()) {
+  for (const m of models) {
     process.stdout.write(
       `${m.id.padEnd(28)} ${m.endpoint.padEnd(10)} ${m.vision ? "vision" : "      "} ${m.tools ? "tools" : "     "}\n`,
     )
@@ -125,13 +127,23 @@ const shouldPick =
   (args.pick === true || (args.pick === null && process.stdin.isTTY && process.stdout.isTTY))
 
 if (shouldPick) {
-  const picked = await pickModel(listModels(), {
-    title: "Pick the upstream model for Claude Code (claude-* will route here)",
+  const picked = await pickModel(models, {
+    title: "Pick the upstream model for Claude Code sonnet/opus (claude-* will route here)",
     allowSkip: true,
     skipLabel: "(use static alias table — claude-* maps to gpt-5.5)",
     defaultIndex: 1,
   })
-  if (picked) args.model = picked.id
+  if (picked) {
+    args.model = picked.id
+    const defaultSmallModel = resolveModel("claude-haiku-4-5").id
+    const smallPicked = await pickModel(models, {
+      title: "Pick the upstream model for Claude Code haiku/small",
+      allowSkip: true,
+      skipLabel: `(follow primary model — ${picked.id})`,
+      defaultIndex: Math.max(1, models.findIndex((m) => m.id === defaultSmallModel) + 1),
+    })
+    if (smallPicked) args.smallModel = smallPicked.id
+  }
 }
 
 if (args.model) {
@@ -182,12 +194,12 @@ process.on("exit", () => { try { restoreClaudeSettings() } catch { /* ignore */ 
 
 if (args.dashboard) {
   setLogQuiet(true)
-  startDashboard({ url, pickedModel: args.model, smallModel: args.smallModel ?? args.model })
+  startDashboard({ url, pickedModel: effectiveModel, smallModel: effectiveSmallModel })
 } else {
   log.info("listening", {
     url,
-    model: args.model,
-    smallModel: args.smallModel ?? args.model,
+    model: effectiveModel,
+    smallModel: effectiveSmallModel,
   })
 }
 
